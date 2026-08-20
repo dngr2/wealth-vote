@@ -5,6 +5,7 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IAggregatorV3} from "./interfaces/IAggregatorV3.sol";
+import {IPriceSource} from "./interfaces/IPriceSource.sol";
 
 /// @title AssetRegistry
 /// @notice Owner-curated set of oracle-priced assets, and a `valueOf(wallet)` view that
@@ -29,10 +30,12 @@ contract AssetRegistry is Ownable {
     uint256 public constant MAX_MAX_STALE = 7 days;
 
     struct Asset {
-        IAggregatorV3 oracle; // price feed
+        IAggregatorV3 oracle; // Chainlink-style feed (address(0) when priced via priceSource)
+        IPriceSource priceSource; // on-chain DEX-TWAP-style source (address(0) when priced via oracle)
         uint8 tokenDecimals; // decimals of the token balance (18 for NATIVE)
-        uint8 priceDecimals; // decimals of the oracle answer (cached at registration)
+        uint8 priceDecimals; // decimals of the price (feed decimals, or 18 for a priceSource)
         bool registered;
+        bool usesPriceSource; // true => price via IPriceSource; false => price via IAggregatorV3
     }
 
     /// @notice Registered asset config keyed by token address (or {NATIVE}).
@@ -48,12 +51,14 @@ contract AssetRegistry is Ownable {
     uint256 public maxStale;
 
     event AssetRegistered(address indexed token, address indexed oracle, uint8 tokenDecimals, uint8 priceDecimals);
+    event AssetPriceSourceRegistered(address indexed token, address indexed priceSource, uint8 tokenDecimals);
     event AssetRemoved(address indexed token);
     event MaxStaleUpdated(uint256 oldMaxStale, uint256 newMaxStale);
 
     error AssetAlreadyRegistered(address token);
     error AssetNotRegistered(address token);
     error ZeroOracle();
+    error ZeroPriceSource();
     error InvalidDecimals();
     error InvalidMaxStale(uint256 maxStale);
     error StalePrice(address token, uint256 updatedAt);
@@ -82,12 +87,45 @@ contract AssetRegistry is Ownable {
         uint8 priceDecimals = oracle.decimals();
         if (priceDecimals > 36) revert InvalidDecimals();
 
-        assets[token] =
-            Asset({oracle: oracle, tokenDecimals: tokenDecimals, priceDecimals: priceDecimals, registered: true});
+        assets[token] = Asset({
+            oracle: oracle,
+            priceSource: IPriceSource(address(0)),
+            tokenDecimals: tokenDecimals,
+            priceDecimals: priceDecimals,
+            registered: true,
+            usesPriceSource: false
+        });
         _assetIndex[token] = _assetList.length;
         _assetList.push(token);
 
         emit AssetRegistered(token, address(oracle), tokenDecimals, priceDecimals);
+    }
+
+    /// @notice Register a recognized asset priced by an on-chain {IPriceSource} (e.g. a DEX TWAP
+    ///         oracle) instead of a Chainlink-style feed. The source returns an 18-decimal price,
+    ///         so `priceDecimals` is cached as 18. The same staleness guard applies to its
+    ///         `updatedAt`. Use {NATIVE} as `token` for native ETH.
+    /// @param token Token address, or {NATIVE} for ETH.
+    /// @param source On-chain price source for the asset.
+    /// @param tokenDecimals Decimals of the token balance (must be 18 for {NATIVE}).
+    function registerAssetWithPriceSource(address token, IPriceSource source, uint8 tokenDecimals) external onlyOwner {
+        if (assets[token].registered) revert AssetAlreadyRegistered(token);
+        if (address(source) == address(0)) revert ZeroPriceSource();
+        if (tokenDecimals > 36) revert InvalidDecimals();
+        if (token == NATIVE && tokenDecimals != 18) revert InvalidDecimals();
+
+        assets[token] = Asset({
+            oracle: IAggregatorV3(address(0)),
+            priceSource: source,
+            tokenDecimals: tokenDecimals,
+            priceDecimals: 18,
+            registered: true,
+            usesPriceSource: true
+        });
+        _assetIndex[token] = _assetList.length;
+        _assetList.push(token);
+
+        emit AssetPriceSourceRegistered(token, address(source), tokenDecimals);
     }
 
     /// @notice Remove a previously registered asset (swap-and-pop).
@@ -140,7 +178,7 @@ contract AssetRegistry is Ownable {
             uint256 bal = token == NATIVE ? wallet.balance : IERC20(token).balanceOf(wallet);
             if (bal == 0) continue;
 
-            uint256 price = _readPrice(token, a.oracle);
+            uint256 price = _readPrice(token, a);
 
             // value += bal * price / 10^priceDecimals / 10^tokenDecimals * 1e18, in two
             // full-precision steps to avoid intermediate overflow.
@@ -149,12 +187,22 @@ contract AssetRegistry is Ownable {
         }
     }
 
-    /// @notice Fetch and validate the latest price for a held asset.
-    function _readPrice(address token, IAggregatorV3 oracle) internal view returns (uint256) {
-        (, int256 answer,, uint256 updatedAt,) = oracle.latestRoundData();
-        if (answer <= 0) revert InvalidPrice(token, answer);
+    /// @notice Fetch and validate the latest price for a held asset, from whichever source the
+    ///         asset is configured with. Both paths share the same non-positive and staleness guards.
+    function _readPrice(address token, Asset storage a) internal view returns (uint256) {
+        uint256 price;
+        uint256 updatedAt;
+        if (a.usesPriceSource) {
+            (price, updatedAt) = a.priceSource.priceOf(token);
+            if (price == 0) revert InvalidPrice(token, int256(0));
+        } else {
+            (, int256 answer,, uint256 feedUpdatedAt,) = a.oracle.latestRoundData();
+            if (answer <= 0) revert InvalidPrice(token, answer);
+            price = uint256(answer);
+            updatedAt = feedUpdatedAt;
+        }
         if (updatedAt + maxStale < block.timestamp) revert StalePrice(token, updatedAt);
-        return uint256(answer);
+        return price;
     }
 
     /// @notice Whether `token` is registered.

@@ -2,8 +2,12 @@
 pragma solidity 0.8.26;
 
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {AssetRegistry} from "./AssetRegistry.sol";
 import {ICrossChainMessenger} from "./interfaces/ICrossChainMessenger.sol";
+import {Attestation, IAttestationValuer} from "./interfaces/IAttestationValuer.sol";
 
 /// @title WealthVote
 /// @notice Non-custodial, wealth-weighted governor. A wallet's voting weight on a proposal is
@@ -17,7 +21,18 @@ import {ICrossChainMessenger} from "./interfaces/ICrossChainMessenger.sol";
 ///      PLUTOCRATIC BY DESIGN. Weight is proportional to wealth; a richer wallet has a louder
 ///      vote. That is the intended model, not an accident. It is Sybil-resistant (splitting a
 ///      wallet does not create value) but not egalitarian.
-contract WealthVote is ReentrancyGuard {
+///
+///      TWO WEIGHT SOURCES. Weight is either the on-chain {AssetRegistry.valueOf} (trustless) or a
+///      trusted-valuer {Attestation} (for holdings that cannot be priced on-chain). Both are
+///      subject to the same running-minimum + permissionless-lower-refresh discipline.
+///
+///      OWNERSHIP-FEE GATE (opt-in). When the owner enables it, a wallet must {register} — paying a
+///      bounded fee FROM the wallet itself — before it may vote, and re-register when that lapses.
+///      Paying from the wallet proves control of its key; the fee is the revenue model. The gate is
+///      disabled by default so nothing changes until an owner turns it on. No admin path reaches
+///      voter funds: fees are forwarded to `feeRecipient` in the same call and never held here.
+contract WealthVote is ReentrancyGuard, Ownable {
+    using SafeERC20 for IERC20;
     /// @notice Vote options.
     enum Support {
         Against,
@@ -50,6 +65,7 @@ contract WealthVote is ReentrancyGuard {
         bool hasVoted;
         Support support;
         uint256 weight; // effective (running-minimum) weight
+        bool attested; // true => weight came from an Attestation (refresh only via the attested path)
     }
 
     /// @notice Value oracle: maps wallets to their live holdings value.
@@ -67,6 +83,41 @@ contract WealthVote is ReentrancyGuard {
     /// @notice Total number of proposals created.
     uint256 public proposalCount;
 
+    // --- Ownership-fee gate (revenue model) ------------------------------
+
+    /// @notice Hard cap on the configurable registration fee (bounds owner power).
+    uint256 public constant MAX_REGISTRATION_FEE = 1 ether;
+
+    /// @notice Bounds on the configurable registration period.
+    uint256 public constant MIN_REGISTRATION_PERIOD = 1 minutes;
+    uint256 public constant MAX_REGISTRATION_PERIOD = 365 days;
+
+    /// @notice When true, {castVote} / {castVoteWithAttestation} require an active registration.
+    bool public registrationRequired;
+
+    /// @notice Fee token for {register}. address(0) means the fee is paid in native ETH.
+    address public feeToken;
+
+    /// @notice Registration fee amount (in `feeToken` units, or wei when native). <= {MAX_REGISTRATION_FEE}.
+    uint256 public registrationFee;
+
+    /// @notice How long one {register} keeps a wallet active.
+    uint256 public registrationPeriod;
+
+    /// @notice Where fees are forwarded (never held by this contract).
+    address public feeRecipient;
+
+    /// @notice Unix time until which a wallet's registration is active.
+    mapping(address wallet => uint256 until) public registeredUntil;
+
+    // --- Attested cross-chain valuation ----------------------------------
+
+    /// @notice Trusted valuer verifier for the attested weight path (address(0) => path disabled).
+    IAttestationValuer public attestationValuer;
+
+    /// @notice Highest attestation nonce consumed for a wallet (strictly-increasing replay guard).
+    mapping(address wallet => uint256 nonce) public attestationNonce;
+
     event ProposalCreated(
         uint256 indexed id, address indexed proposer, bytes32 descriptionHash, uint64 start, uint64 end, uint256 quorum
     );
@@ -76,6 +127,10 @@ contract WealthVote is ReentrancyGuard {
         uint256 indexed id, bool succeeded, uint256 forVotes, uint256 againstVotes, uint256 abstainVotes
     );
     event TallyReported(uint256 indexed id, uint256 dstChainId, address indexed tallier);
+    event RegistrationConfigured(bool required, address feeToken, uint256 fee, uint256 period, address feeRecipient);
+    event Registered(address indexed wallet, uint256 registeredUntil, uint256 feePaid);
+    event AttestationValuerSet(address indexed valuer);
+    event VoteCastWithAttestation(uint256 indexed id, address indexed voter, Support support, uint256 weight);
 
     error InvalidWindow(uint64 start, uint64 end);
     error UnknownProposal(uint256 id);
@@ -87,10 +142,102 @@ contract WealthVote is ReentrancyGuard {
     error NotEnded(uint256 id);
     error AlreadyFinalized(uint256 id);
     error NotFinalized(uint256 id);
+    error NotRegistered(address wallet);
+    error RegistrationDisabled();
+    error FeeTooHigh(uint256 fee);
+    error InvalidPeriod(uint256 period);
+    error ZeroRecipient();
+    error IncorrectFee(uint256 sent, uint256 expected);
+    error FeeTransferFailed();
+    error AttestationPathDisabled();
+    error AttestationWalletMismatch(address wallet, address expected);
+    error StaleNonce(uint256 provided, uint256 current);
+    error NotAttested(uint256 id, address voter);
+    error IsAttested(uint256 id, address voter);
 
     /// @param registry_ The asset registry providing `valueOf`.
-    constructor(AssetRegistry registry_) {
+    /// @dev The deployer becomes owner (controls the fee gate and attested-path config only).
+    constructor(AssetRegistry registry_) Ownable(msg.sender) {
         registry = registry_;
+    }
+
+    // ---------------------------------------------------------------------
+    // Owner configuration: ownership-fee gate + attested valuation
+    // ---------------------------------------------------------------------
+
+    /// @notice Configure (and enable/disable) the ownership-fee gate.
+    /// @dev Bounded: `fee <= MAX_REGISTRATION_FEE`, and when enabled `period` must be within
+    ///      [MIN_REGISTRATION_PERIOD, MAX_REGISTRATION_PERIOD] and `recipient` non-zero.
+    /// @param enabled Whether voting requires an active registration.
+    /// @param token Fee token; address(0) for native ETH.
+    /// @param fee Fee amount (bounded).
+    /// @param period Active duration granted per {register}.
+    /// @param recipient Fee sink (fees are forwarded here, never held).
+    function setRegistration(bool enabled, address token, uint256 fee, uint256 period, address recipient)
+        external
+        onlyOwner
+    {
+        if (fee > MAX_REGISTRATION_FEE) revert FeeTooHigh(fee);
+        if (enabled) {
+            if (period < MIN_REGISTRATION_PERIOD || period > MAX_REGISTRATION_PERIOD) revert InvalidPeriod(period);
+            if (recipient == address(0)) revert ZeroRecipient();
+        }
+        registrationRequired = enabled;
+        feeToken = token;
+        registrationFee = fee;
+        registrationPeriod = period;
+        feeRecipient = recipient;
+        emit RegistrationConfigured(enabled, token, fee, period, recipient);
+    }
+
+    /// @notice Set the trusted valuer verifier used by the attested weight path (address(0) disables it).
+    function setAttestationValuer(IAttestationValuer valuer) external onlyOwner {
+        attestationValuer = valuer;
+        emit AttestationValuerSet(address(valuer));
+    }
+
+    // ---------------------------------------------------------------------
+    // Proof-of-ownership registration (pay the fee FROM the wallet to vote)
+    // ---------------------------------------------------------------------
+
+    /// @notice Open (or renew) the caller's voting rights by paying the registration fee from the
+    ///         caller's own wallet. Paying from the wallet proves control of its key; the fee is
+    ///         forwarded to `feeRecipient` in this call. Renewing while still active extends the
+    ///         existing expiry by a full period; otherwise it starts from now.
+    /// @dev Native fee: send exactly `registrationFee` as msg.value. ERC20 fee: send no ETH and
+    ///      have approved this contract for `registrationFee` of `feeToken`.
+    function register() external payable nonReentrant {
+        if (!registrationRequired) revert RegistrationDisabled();
+
+        uint256 fee = registrationFee;
+        address token = feeToken;
+        address recipient = feeRecipient;
+
+        if (token == address(0)) {
+            if (msg.value != fee) revert IncorrectFee(msg.value, fee);
+            if (fee > 0) {
+                (bool ok,) = payable(recipient).call{value: fee}("");
+                if (!ok) revert FeeTransferFailed();
+            }
+        } else {
+            if (msg.value != 0) revert IncorrectFee(msg.value, 0);
+            if (fee > 0) IERC20(token).safeTransferFrom(msg.sender, recipient, fee);
+        }
+
+        uint256 base = registeredUntil[msg.sender] > block.timestamp ? registeredUntil[msg.sender] : block.timestamp;
+        uint256 until = base + registrationPeriod;
+        registeredUntil[msg.sender] = until;
+        emit Registered(msg.sender, until, fee);
+    }
+
+    /// @notice Whether `wallet` currently has an active registration (or the gate is disabled).
+    function isRegistered(address wallet) public view returns (bool) {
+        return !registrationRequired || registeredUntil[wallet] >= block.timestamp;
+    }
+
+    /// @dev Revert unless `wallet` may vote under the current gate configuration.
+    function _requireRegistered(address wallet) internal view {
+        if (registrationRequired && registeredUntil[wallet] < block.timestamp) revert NotRegistered(wallet);
     }
 
     // ---------------------------------------------------------------------
@@ -131,6 +278,7 @@ contract WealthVote is ReentrancyGuard {
 
         Receipt storage r = _receipts[id][msg.sender];
         if (r.hasVoted) revert AlreadyVoted(id, msg.sender);
+        _requireRegistered(msg.sender);
 
         uint256 weight = registry.valueOf(msg.sender);
         if (weight == 0) revert ZeroWeight(msg.sender);
@@ -145,6 +293,62 @@ contract WealthVote is ReentrancyGuard {
         emit VoteCast(id, msg.sender, support, weight);
     }
 
+    /// @notice Cast a vote whose weight comes from a trusted-valuer {Attestation} rather than
+    ///         on-chain holdings — for value that lives on chains/coins this deployment cannot
+    ///         price on-chain. The caller IS the attested wallet (so control is proven), must have
+    ///         an active registration when the fee gate is on, and the attestation must be
+    ///         unexpired, carry the required valuer signatures, and use a fresh (monotonic) nonce.
+    /// @param id Proposal id.
+    /// @param support Against / For / Abstain.
+    /// @param att The signed attestation (its `wallet` must equal msg.sender).
+    /// @param signatures Valuer signatures over `att`, ascending by signer address.
+    function castVoteWithAttestation(uint256 id, Support support, Attestation calldata att, bytes[] calldata signatures)
+        external
+        nonReentrant
+    {
+        Proposal storage p = _proposals[id];
+        if (p.end == 0) revert UnknownProposal(id);
+        if (block.timestamp < p.start || block.timestamp > p.end) revert NotActive(id);
+
+        Receipt storage r = _receipts[id][msg.sender];
+        if (r.hasVoted) revert AlreadyVoted(id, msg.sender);
+        _requireRegistered(msg.sender);
+        if (att.wallet != msg.sender) revert AttestationWalletMismatch(att.wallet, msg.sender);
+
+        uint256 weight = _consumeAttestation(msg.sender, att, signatures);
+        if (weight == 0) revert ZeroWeight(msg.sender);
+
+        r.hasVoted = true;
+        r.support = support;
+        r.weight = weight;
+        r.attested = true;
+
+        _addWeight(p, support, weight);
+        _activeProposals[msg.sender].push(id);
+
+        emit VoteCastWithAttestation(id, msg.sender, support, weight);
+    }
+
+    /// @dev Verify + replay-guard an attestation, returning the attested value as weight.
+    ///      Reverts unless the attested path is enabled, the valuer threshold is met, the
+    ///      attestation is unexpired, and its nonce is strictly greater than the last consumed for
+    ///      `wallet`. Advances the wallet's nonce so the same (or an older) attestation can't reuse.
+    function _consumeAttestation(address wallet, Attestation calldata att, bytes[] calldata signatures)
+        internal
+        returns (uint256 value)
+    {
+        IAttestationValuer valuer = attestationValuer;
+        if (address(valuer) == address(0)) revert AttestationPathDisabled();
+
+        valuer.verifyAttestation(att, signatures); // expiry + M-of-N threshold + authorized signers
+
+        uint256 current = attestationNonce[wallet];
+        if (att.nonce <= current) revert StaleNonce(att.nonce, current);
+        attestationNonce[wallet] = att.nonce;
+
+        return att.value;
+    }
+
     /// @notice Permissionlessly re-check `voter`'s value and lower their recorded weight (and the
     ///         running tally) to it if it has fallen. Never raises. Callable only while the vote is
     ///         open — the window's closing weight relies on someone refreshing near close.
@@ -157,10 +361,45 @@ contract WealthVote is ReentrancyGuard {
 
         Receipt storage r = _receipts[id][voter];
         if (!r.hasVoted) revert HasNotVoted(id, voter);
+        // Attested votes have no on-chain valuation to compare against; they refresh via the
+        // attested path only. Otherwise anyone could zero an attested vote through registry.valueOf.
+        if (r.attested) revert IsAttested(id, voter);
 
         uint256 current = registry.valueOf(voter);
         uint256 old = r.weight;
         // Running minimum: only ever reduce. Re-acquiring assets cannot restore weight.
+        if (current < old) {
+            uint256 delta = old - current;
+            _subWeight(p, r.support, delta);
+            r.weight = current;
+            emit WeightRefreshed(id, voter, old, current);
+        }
+    }
+
+    /// @notice Permissionlessly lower an attested voter's weight using a FRESHER, LOWER attestation.
+    ///         Anyone (e.g. an opponent) can obtain and submit a newer valuer attestation showing
+    ///         `voter` is worth less and cut their weight/tally to it. Never raises: a higher
+    ///         attested value is ignored (but still consumes the nonce). Callable only while open.
+    /// @param id Proposal id.
+    /// @param voter Attested voter to re-check.
+    /// @param att Fresh attestation for `voter` (its `wallet` must equal `voter`).
+    /// @param signatures Valuer signatures over `att`, ascending by signer address.
+    function refreshWithAttestation(uint256 id, address voter, Attestation calldata att, bytes[] calldata signatures)
+        external
+        nonReentrant
+    {
+        Proposal storage p = _proposals[id];
+        if (p.end == 0) revert UnknownProposal(id);
+        if (block.timestamp > p.end) revert VotingClosed(id);
+
+        Receipt storage r = _receipts[id][voter];
+        if (!r.hasVoted) revert HasNotVoted(id, voter);
+        if (!r.attested) revert NotAttested(id, voter);
+        if (att.wallet != voter) revert AttestationWalletMismatch(att.wallet, voter);
+
+        uint256 current = _consumeAttestation(voter, att, signatures);
+        uint256 old = r.weight;
+        // Running minimum: only ever reduce, exactly like the on-chain refresh.
         if (current < old) {
             uint256 delta = old - current;
             _subWeight(p, r.support, delta);

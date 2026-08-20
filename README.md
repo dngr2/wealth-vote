@@ -114,3 +114,68 @@ forge test
 ```
 
 Foundry, solc 0.8.26, `via_ir`, cancun. OpenZeppelin v5. MIT licensed.
+
+## Expansion (v2): ownership-fee gate, attested cross-chain valuation, DEX-TWAP price source
+
+Three additive features. All original behavior is preserved (the 49 v1 tests are unchanged and
+still green); the suite is now 91 tests across 8 suites.
+
+- **Proof-of-ownership fee gate (revenue model).** Opt-in and off by default. When the owner enables
+  it (`setRegistration(enabled, feeToken, fee, period, recipient)`), a wallet must `register()` —
+  paying a **bounded** fee (native ETH, or a configured ERC20) **from the wallet itself** — before
+  `castVote` / `castVoteWithAttestation` will accept it. Paying from the wallet proves control of
+  its key; the fee is the monetization. `register()` sets `registeredUntil[wallet] = now + period`
+  (renewing while still active **extends** by a full period) and **forwards the fee to
+  `feeRecipient` in the same call** — the contract never holds it, and there is **no admin path to
+  voter funds**. Registration lapses and must be renewed, so ownership is re-checked regularly. The
+  fee is capped by the immutable `MAX_REGISTRATION_FEE` and the period by
+  `[MIN_REGISTRATION_PERIOD, MAX_REGISTRATION_PERIOD]`, bounding owner power.
+- **Attested cross-chain valuation (any coin / any chain).** Holdings that cannot be priced
+  on-chain (arbitrary coins on arbitrary chains, priced off-chain via CMC + block explorers) enter
+  weight through a signed `Attestation(wallet, value, srcChainId, nonce, expiry)`. `AttestationValuer`
+  (EIP-712) verifies it against an owner-managed **M-of-N valuer set** (`requiredSignatures` distinct
+  authorized signers, submitted ascending by address to dedupe). `castVoteWithAttestation` and
+  `refreshWithAttestation` require the attestation to be **unexpired**, carry the **threshold** of
+  valuer signatures, and use a **strictly-increasing per-wallet nonce** (replay-safe). Attested
+  weight is subject to the **same running-minimum**: `refreshWithAttestation` is permissionless, so
+  an opponent can submit a fresher, **lower** attestation to cut an inflated weight; a higher one
+  never raises it.
+- **On-chain DEX-TWAP price source.** `interface IPriceSource { priceOf(token) → (price1e18,
+  updatedAt); }`. `AssetRegistry.registerAssetWithPriceSource(...)` prices an asset via an
+  `IPriceSource` (e.g. a DEX TWAP oracle) instead of a Chainlink-style feed, under the **same
+  staleness and non-positive-price guards**. An asset with a DEX pool can thus be priced trustlessly
+  on-chain rather than via a centralized feed. `MockTwapPriceSource` backs the tests.
+
+### v2 trust assumptions (stated plainly)
+
+- **The valuer set is a TRUSTED oracle.** Whoever holds `requiredSignatures` of the valuer keys can
+  attest **any** value for **any** wallet. The attested path deliberately **trades trustlessness for
+  coverage**. It is mitigated — not eliminated — by: attestation `expiry` (short-lived), the M-of-N
+  signature threshold, the strictly-increasing nonce (replay guard), the ownership-fee gate (only a
+  wallet that paid can spend an attestation), and permissionless **lower**-refresh (opponents can
+  challenge an inflated weight with a fresher, lower attestation). On-chain `valueOf` weight remains
+  fully trustless; only the attested path carries valuer trust.
+- **The DEX-TWAP source is a price surface.** A TWAP oracle is manipulation-resistant, not
+  manipulation-proof; a sufficiently capitalized attacker can move a thin pool over the averaging
+  window. It is bounded by the same staleness guard as a feed, and choosing sound pools/sources is a
+  governance responsibility, exactly like choosing feeds.
+- **Still plutocratic, still bridge-trusting.** v2 changes neither: weight is wealth, and
+  cross-chain aggregation remains only as sound as the messenger and the source allowlist.
+
+### v2 tests
+
+- `Registration.t.sol` — unregistered vote reverts; register → vote works; expiry reverts; renew
+  extends; native **and** ERC20 fee forwarded exactly (contract holds nothing); fee cap, period
+  bounds, zero-recipient and owner-only guards; gate-off backward compatibility.
+- `Attestation.t.sol` — valid single- and M-of-N attested votes; expired, wrong/insufficient/
+  duplicate signers, replayed nonce, wallet mismatch, and disabled-path all revert; a fresher lower
+  attestation lowers weight while a higher one never raises it; the fee gate and the on-chain/attested
+  refresh separation are honored; attested weight counts at finalize.
+- `PriceSource.t.sol` — an `IPriceSource`-priced asset contributes to `valueOf` (mixed with feed
+  assets, across token decimals, tracking price moves); a stale TWAP reverts for a held asset and is
+  ignored when the asset is not held; zero price reverts; registration guards.
+- `AttestationInvariant.t.sol` — the tally-equals-sum-of-receipts and running-minimum invariants hold
+  on the attested path behind the fee gate, exactly as on the on-chain path.
+
+A mutation check backs the attested replay guard: weakening `_consumeAttestation`'s
+`if (att.nonce <= current)` to `<` (allowing a nonce to be reused) fails `test_replayedNonceReverts`.
