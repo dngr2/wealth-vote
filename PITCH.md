@@ -1,22 +1,27 @@
 # WealthVote
 
-**Vote with what you own — no deposit, no lockup. Your weight is the live oracle value of your
-wallet, checked all the way to close.**
+**Stake-weighted governance where borrowing tokens to vote does not work — no deposit, no lockup.**
 
-Most token governance makes you *stake* to vote: lock tokens, get weight, unlock later. WealthVote
-drops the custody. It reads what your wallet already holds — registered ERC20s and native ETH —
-prices it through Chainlink-style feeds, and that value *is* your vote. Nothing leaves your wallet.
+For DAOs and communities that want voting weight tied to real, held wealth. A wallet votes with the
+oracle-priced value of the assets it already holds — read from `balanceOf`, never deposited or
+locked. That value is the vote.
 
-The catch every non-custodial design has to answer is flash value: borrow a whale's bag, vote, give
-it back. WealthVote answers it with one rule — your recorded weight is the **minimum value your
-wallet sustains from the moment you vote until the poll closes**. A permissionless `refresh` lets
-*anyone* re-price a voter and ratchet their weight down when the assets leave. Vote big, dump, and
-an opponent zeroes you out. Re-buy later — too late, the minimum already dropped.
+Every non-custodial design has to answer flash value: borrow a whale's bag, be holding it at the
+snapshot, vote, give it back. Snapshot governance targets exactly one block, so it can't. WealthVote
+answers with one rule: your recorded weight is the **minimum value your wallet sustains from the
+moment you vote until the poll closes**. A permissionless `refresh` lets *anyone* re-price a voter and
+ratchet their weight — and the tally — down when the assets leave, and it never raises. Vote big,
+move the assets out, and an opponent zeroes you. Re-buy later — too late, the minimum already
+dropped. Borrowed weight is worthless because you cannot hold the assets for the whole window for
+free.
 
-- **Non-custodial:** weight from `balanceOf`, not from a vault.
-- **Flash-loan resistant:** sustained-minimum weight, enforced by permissionless refresh.
+- **Non-custodial:** weight from `balanceOf`, not from a vault. No admin path to voter funds.
+- **Flash-vote resistant:** sustained-minimum weight, enforced by permissionless refresh — the real
+  upgrade over one-block snapshot governance.
 - **Sybil-resistant:** splitting a wallet doesn't mint value.
-- **Cross-chain:** per-chain tallies summed by a home-chain aggregator.
-- **Honest about it:** plutocratic by design, oracle- and bridge-trusted — spelled out, not hidden.
+- **v2:** opt-in proof-of-ownership fee gate (revenue); M-of-N attested valuation for any coin on any
+  chain; on-chain DEX-TWAP price source.
+- **Honest about the trade-offs:** plutocratic by design; oracle-, valuer-, and bridge-trusted paths
+  are spelled out, not hidden.
 
-49 Foundry tests, invariant-checked, MIT.
+91 Foundry tests across 8 suites, invariant- and mutation-checked. MIT.
