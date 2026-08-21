@@ -51,8 +51,13 @@ contract AttestationHandler is Test {
         support = uint8(bound(support, 0, 2));
         uint256 nonce = ++nonceOf[v];
         Attestation memory att = Attestation({wallet: v, value: value, srcChainId: 1, nonce: nonce, expiry: FAR_EXPIRY});
+        // _sigs() makes an external call (valuer.hashAttestation); evaluating it inside the argument
+        // list would consume the prank below, so the cast would arrive from this handler (not a
+        // registered voter) and revert NotRegistered — silently discarded under fail_on_revert=false,
+        // leaving the invariant asserting on empty state. Hoist it so the prank targets the cast.
+        bytes[] memory sigs = _sigs(att);
         vm.prank(v);
-        gov.castVoteWithAttestation(proposalId, WealthVote.Support(support), att, _sigs(att));
+        gov.castVoteWithAttestation(proposalId, WealthVote.Support(support), att, sigs);
         castWeight[v] = value;
     }
 
@@ -121,6 +126,7 @@ contract AttestationInvariantTest is StdInvariant, Test {
     }
 
     /// @dev Each tally equals the sum of the effective weights of the receipts on that side.
+    /// forge-config: default.invariant.fail-on-revert = true
     function invariant_attestedTalliesEqualSumOfReceipts() public view {
         uint256 sumFor;
         uint256 sumAgainst;
@@ -142,6 +148,7 @@ contract AttestationInvariantTest is StdInvariant, Test {
 
     /// @dev Attested weight is a running MINIMUM: it can never exceed the value recorded at cast,
     ///      no matter how many higher attestations a refresh submits.
+    /// forge-config: default.invariant.fail-on-revert = true
     function invariant_attestedWeightNeverExceedsCastWeight() public view {
         uint256 n = handler.votersLength();
         for (uint256 i = 0; i < n; ++i) {
